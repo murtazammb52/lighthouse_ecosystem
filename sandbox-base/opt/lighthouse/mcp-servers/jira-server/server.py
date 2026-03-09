@@ -306,5 +306,178 @@ def get_linked_tickets(key: str) -> str:
         return json.dumps({"error": f"Unexpected error: {exc}"})
 
 
+@mcp.tool()
+def create_epic(title: str, description: str, acceptance_criteria: str = "") -> str:
+    """Create a Jira Epic. Returns the new epic key and URL."""
+    if not JIRA_BASE_URL:
+        return json.dumps({"error": "JIRA_BASE_URL environment variable is not set"})
+
+    # Resolve the project key from JIRA_PROJECT_KEY env var or derive from JIRA_BASE_URL
+    project_key = os.environ.get("JIRA_PROJECT_KEY", "")
+    if not project_key:
+        return json.dumps({"error": "JIRA_PROJECT_KEY environment variable is not set"})
+
+    body_text = description
+    if acceptance_criteria:
+        body_text += f"\n\nAcceptance Criteria:\n{acceptance_criteria}"
+
+    try:
+        with httpx.Client(timeout=HTTP_TIMEOUT) as client:
+            payload: dict[str, Any] = {
+                "fields": {
+                    "project": {"key": project_key},
+                    "summary": title,
+                    "description": _text_to_adf(body_text),
+                    "issuetype": {"name": "Epic"},
+                    "labels": ["lighthouse"],
+                }
+            }
+            # Epic name field (required in some Jira configs)
+            try:
+                payload["fields"]["customfield_10011"] = title
+            except Exception:
+                pass
+
+            resp = client.post(_api_url("/rest/api/3/issue"), headers=_auth_headers(), json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            epic_key = data.get("key", "")
+            return json.dumps({
+                "success": True,
+                "key": epic_key,
+                "url": f"{JIRA_BASE_URL}/browse/{epic_key}",
+                "title": title,
+            })
+    except httpx.HTTPStatusError as exc:
+        body = exc.response.text
+        return json.dumps({"error": f"HTTP {exc.response.status_code}: {body}"})
+    except Exception as exc:
+        return json.dumps({"error": f"Unexpected error: {exc}"})
+
+
+@mcp.tool()
+def create_story(
+    epic_key: str,
+    title: str,
+    description: str,
+    story_points: int = 3,
+    labels: list[str] | None = None,
+) -> str:
+    """Create a Jira Story linked to an Epic. Returns the new story key and URL."""
+    if not JIRA_BASE_URL:
+        return json.dumps({"error": "JIRA_BASE_URL environment variable is not set"})
+
+    project_key = os.environ.get("JIRA_PROJECT_KEY", "")
+    if not project_key:
+        return json.dumps({"error": "JIRA_PROJECT_KEY environment variable is not set"})
+
+    story_labels = ["lighthouse"] + (labels or [])
+
+    try:
+        with httpx.Client(timeout=HTTP_TIMEOUT) as client:
+            payload: dict[str, Any] = {
+                "fields": {
+                    "project": {"key": project_key},
+                    "summary": title,
+                    "description": _text_to_adf(description),
+                    "issuetype": {"name": "Story"},
+                    "labels": story_labels,
+                    "customfield_10016": story_points,   # story points (next-gen)
+                    "customfield_10014": epic_key,        # epic link
+                }
+            }
+            resp = client.post(_api_url("/rest/api/3/issue"), headers=_auth_headers(), json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            story_key = data.get("key", "")
+            return json.dumps({
+                "success": True,
+                "key": story_key,
+                "epic_key": epic_key,
+                "url": f"{JIRA_BASE_URL}/browse/{story_key}",
+                "title": title,
+                "story_points": story_points,
+            })
+    except httpx.HTTPStatusError as exc:
+        body = exc.response.text
+        return json.dumps({"error": f"HTTP {exc.response.status_code}: {body}"})
+    except Exception as exc:
+        return json.dumps({"error": f"Unexpected error: {exc}"})
+
+
+@mcp.tool()
+def get_next_ticket(repo: str = "", assignee: str = "") -> str:
+    """Get open, unassigned Jira tickets ordered by priority for the current project.
+    Optionally filter by repo label or assignee. Returns tickets suitable for pickup."""
+    if not JIRA_BASE_URL:
+        return json.dumps({"error": "JIRA_BASE_URL environment variable is not set"})
+
+    project_key = os.environ.get("JIRA_PROJECT_KEY", "")
+    if not project_key:
+        return json.dumps({"error": "JIRA_PROJECT_KEY environment variable is not set"})
+
+    # Build JQL query: open stories/bugs with lighthouse label, unassigned, ordered by priority
+    jql_parts = [
+        f"project = {project_key}",
+        'issuetype in ("Story", "Bug", "Task")',
+        'status in ("To Do", "Open", "Backlog", "Ready for Development")',
+        "assignee is EMPTY",
+        'labels = "lighthouse"',
+    ]
+    if repo:
+        safe_repo = repo.replace('"', "").replace("/", "-")
+        jql_parts.append(f'labels = "{safe_repo}"')
+
+    jql = " AND ".join(jql_parts) + " ORDER BY priority ASC, created ASC"
+
+    try:
+        with httpx.Client(timeout=HTTP_TIMEOUT) as client:
+            params = {
+                "jql": jql,
+                "maxResults": 10,
+                "fields": "summary,status,priority,issuetype,labels,customfield_10016,customfield_10014,issuelinks",
+            }
+            resp = client.get(_api_url("/rest/api/3/search"), headers=_auth_headers(), params=params)
+            resp.raise_for_status()
+            data = resp.json()
+
+        tickets = []
+        for issue in data.get("issues", []):
+            fields = issue.get("fields", {})
+            # Check for blocking links
+            issue_links = fields.get("issuelinks", [])
+            blockers = [
+                lnk["inwardIssue"]["key"]
+                for lnk in issue_links
+                if lnk.get("type", {}).get("inward", "") in ("is blocked by", "blocks")
+                and "inwardIssue" in lnk
+                and lnk["inwardIssue"].get("fields", {}).get("status", {}).get("name", "") not in ("Done", "Closed", "Resolved")
+            ]
+            tickets.append({
+                "key": issue.get("key", ""),
+                "summary": fields.get("summary", ""),
+                "type": fields.get("issuetype", {}).get("name", ""),
+                "priority": fields.get("priority", {}).get("name", "Medium"),
+                "status": fields.get("status", {}).get("name", ""),
+                "story_points": fields.get("customfield_10016"),
+                "epic_key": fields.get("customfield_10014"),
+                "labels": fields.get("labels", []),
+                "open_blockers": blockers,
+                "url": f"{JIRA_BASE_URL}/browse/{issue.get('key', '')}",
+            })
+
+        return json.dumps({
+            "success": True,
+            "tickets": tickets,
+            "total": data.get("total", 0),
+            "recommendation": tickets[0]["key"] if tickets and not tickets[0]["open_blockers"] else None,
+        })
+    except httpx.HTTPStatusError as exc:
+        body = exc.response.text
+        return json.dumps({"error": f"HTTP {exc.response.status_code}: {body}"})
+    except Exception as exc:
+        return json.dumps({"error": f"Unexpected error: {exc}"})
+
+
 if __name__ == "__main__":
     mcp.run()

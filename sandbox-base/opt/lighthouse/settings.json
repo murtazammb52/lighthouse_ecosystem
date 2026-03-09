@@ -6,7 +6,37 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/opt/lighthouse/hooks/pre-commit-lint.sh",
+            "command": "/opt/lighthouse/hooks/compile-check.sh",
+            "timeout": 60000
+          },
+          {
+            "type": "command",
+            "command": "/opt/lighthouse/hooks/code-quality.sh",
+            "timeout": 30000
+          },
+          {
+            "type": "command",
+            "command": "/opt/lighthouse/hooks/duplication-check.sh",
+            "timeout": 30000
+          },
+          {
+            "type": "command",
+            "command": "/opt/lighthouse/hooks/coverage-check.sh",
+            "timeout": 120000
+          }
+        ]
+      },
+      {
+        "matcher": "Bash(git push *)",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/opt/lighthouse/hooks/vulnerability-scan.sh",
+            "timeout": 120000
+          },
+          {
+            "type": "command",
+            "command": "/opt/lighthouse/hooks/eol-check.sh",
             "timeout": 30000
           }
         ]
